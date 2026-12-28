@@ -1,0 +1,64 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'boot-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（如 boot-20261228；不存在时在默认分支 HEAD 创建）'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download latest successful kernel and rootfs artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          K_JSON=$(gh run list -R "$GITHUB_REPOSITORY" --workflow kernel.yml --status success -L 1 --json databaseId,headSha)
+          R_JSON=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rootfs.yml --status success -L 1 --json databaseId,headSha)
+          K_RUN=$(printf '%s' "$K_JSON" | jq -r '.[0].databaseId')
+          R_RUN=$(printf '%s' "$R_JSON" | jq -r '.[0].databaseId')
+          K_SHA=$(printf '%s' "$K_JSON" | jq -r '.[0].headSha')
+          R_SHA=$(printf '%s' "$R_JSON" | jq -r '.[0].headSha')
+          test -n "$K_RUN" && test "$K_RUN" != "null" || { echo "no successful kernel-build run"; exit 1; }
+          test -n "$R_RUN" && test "$R_RUN" != "null" || { echo "no successful rootfs-build run"; exit 1; }
+          K_ART=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$K_RUN/artifacts" --jq '.artifacts[] | select(.name | startswith("sagit-kernel-")) | .name' | head -1)
+          test -n "$K_ART" || { echo "kernel run $K_RUN has no sagit-kernel-* artifact"; exit 1; }
+          echo "kernel: run $K_RUN ($K_SHA) artifact $K_ART"
+          echo "rootfs: run $R_RUN ($R_SHA)"
+          gh run download "$K_RUN" -R "$GITHUB_REPOSITORY" -n "$K_ART" -D artifacts/kernel
+          gh run download "$R_RUN" -R "$GITHUB_REPOSITORY" -n sagit-debian13-rootfs -D artifacts/rootfs
+          {
+            echo "kernel: commit $K_SHA — https://github.com/$GITHUB_REPOSITORY/actions/runs/$K_RUN"
+            echo "rootfs: commit $R_SHA — https://github.com/$GITHUB_REPOSITORY/actions/runs/$R_RUN"
+          } > artifacts/SOURCES.txt
+          cat artifacts/SOURCES.txt
+          ls -la artifacts/kernel artifacts/rootfs
+
+      - name: Publish GitHub Release
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          test -n "$TAG" || { echo "empty tag"; exit 1; }
+          ASSETS="artifacts/kernel/* artifacts/rootfs/* artifacts/SOURCES.txt"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" $ASSETS --clobber
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" $ASSETS \
+              --title "Mi 6 (sagit) $TAG" --notes-file artifacts/SOURCES.txt
+          fi
+          echo "release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
