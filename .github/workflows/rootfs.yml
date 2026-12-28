@@ -2,9 +2,19 @@ name: rootfs-build
 
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows: ["kernel-build"]
+    types: [completed]
+    branches: [master]
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/rootfs.yml'
+      - 'rootfs-integration/**'
 
 jobs:
   rootfs:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -27,14 +37,25 @@ jobs:
             || sudo apt-get install -y --no-install-recommends qemu-user-binfmt
           which mmdebstrap && mmdebstrap --version
 
-      - name: Download latest kernel artifacts (Image/modules/boot-rescue)
+      - name: Download kernel artifacts (Image/modules/boot-rescue)
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow kernel.yml --status success -L 1 --json databaseId --jq '.[0].databaseId')
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            # triggered by kernel-build completing: use that exact run
+            RUN_ID="$WORKFLOW_RUN_ID"
+          else
+            # push/dispatch: newest successful kernel-build run (safe while a newer one is still building)
+            RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow kernel.yml --status success -L 1 --json databaseId --jq '.[0].databaseId')
+          fi
           echo "using kernel run: $RUN_ID"
-          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" \
-            -n "sagit-kernel-$TREE_REF" -D kernel-artifacts
+          # kernel-build names its artifact sagit-kernel-<tree_ref>; resolve it from the run instead of assuming TREE_REF
+          ARTIFACT_NAME=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name | startswith("sagit-kernel-")) | .name' | head -1)
+          test -n "$ARTIFACT_NAME" || { echo "kernel run $RUN_ID has no sagit-kernel-* artifact"; exit 1; }
+          echo "using kernel artifact: $ARTIFACT_NAME"
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "$ARTIFACT_NAME" -D kernel-artifacts
           test -f kernel-artifacts/modules.tar.gz || {
             echo "kernel artifact lacks modules.tar.gz; rerun kernel.yml first"; exit 1; }
           cat kernel-artifacts/kver.txt
